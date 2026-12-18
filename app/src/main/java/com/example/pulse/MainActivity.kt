@@ -52,8 +52,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fingerOverlay: FingerOverlayView
     private lateinit var breathingView: BreathingView
     private lateinit var statusText: TextView
-    private lateinit var measureButton: TextView
-    private lateinit var breathButton: TextView
+    private lateinit var measureButton: DeviceButton
+    private lateinit var breathButton: LinearLayout
+    private lateinit var breathTitle: TextView
+    private lateinit var breathSubtitle: TextView
     private lateinit var soundButton: TextView
 
     private val analyzerExecutor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -220,7 +222,7 @@ class MainActivity : AppCompatActivity() {
         ).apply { topMargin = dp(14) })
 
         statusText = TextView(this).apply {
-            text = "«Измерить» — обычный замер.\n«Дыхание» — упражнение с замером до и после."
+            text = "Нажмите «Измерить» и приложите палец к камере"
             textSize = 15f
             setTextColor(Palette.TEXT)
             gravity = Gravity.CENTER
@@ -229,12 +231,49 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(14) })
 
-        val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        measureButton = makeButton("Измерить", Palette.RED) { onMeasureClicked() }
-        breathButton = makeButton("Дыхание", Palette.CARD) { onBreathClicked() }
-        buttons.addView(measureButton, LinearLayout.LayoutParams(0, dp(56), 1f).apply { rightMargin = dp(6) })
-        buttons.addView(breathButton, LinearLayout.LayoutParams(0, dp(56), 1f).apply { leftMargin = dp(6) })
-        root.addView(buttons, LinearLayout.LayoutParams(
+        // Главная кнопка прибора — по центру
+        measureButton = DeviceButton(this).apply {
+            setOnClickListener { onMeasureClicked() }
+        }
+        root.addView(measureButton, LinearLayout.LayoutParams(dp(150), dp(150)).apply {
+            topMargin = dp(12)
+            gravity = Gravity.CENTER_HORIZONTAL
+        })
+
+        // Дыхательное упражнение — ниже, второстепенная кнопка
+        breathButton = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            background = roundedBg(Palette.CARD, dp(16).toFloat())
+            isClickable = true
+            setOnClickListener { onBreathClicked() }
+        }
+        breathButton.addView(TextView(this).apply {
+            text = "🌬"
+            textSize = 28f
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            rightMargin = dp(14)
+        })
+        val breathTexts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        breathTitle = TextView(this).apply {
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Palette.TEXT)
+        }
+        breathSubtitle = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Palette.GRAY)
+        }
+        breathTexts.addView(breathTitle)
+        breathTexts.addView(breathSubtitle)
+        breathButton.addView(breathTexts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        breathButton.addView(TextView(this).apply {
+            text = "›"
+            textSize = 26f
+            setTextColor(Palette.GRAY)
+        })
+        root.addView(breathButton, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(16) })
 
@@ -258,12 +297,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateButtons() {
         val breathingFlow = mode == Mode.BEFORE || mode == Mode.BREATHING || mode == Mode.AFTER
-        measureButton.text = if (mode == Mode.MEASURE) "Стоп" else "Измерить"
-        breathButton.text = if (breathingFlow) "Стоп" else "Дыхание"
+        measureButton.label = if (mode == Mode.MEASURE) "СТОП" else "ИЗМЕРИТЬ"
+        measureButton.active = mode == Mode.MEASURE
         measureButton.alpha = if (breathingFlow) 0.4f else 1f
+        breathTitle.text = if (breathingFlow) "Остановить упражнение" else "Дыхательное упражнение"
+        breathSubtitle.text = if (breathingFlow) "Нажмите, чтобы прервать" else "Спокойное дыхание для снижения пульса"
         breathButton.alpha = if (mode == Mode.MEASURE) 0.4f else 1f
         breathButton.background = roundedBg(
-            if (breathingFlow) Palette.RED else Palette.CARD, dp(14).toFloat()
+            if (breathingFlow) Color.rgb(120, 30, 40) else Palette.CARD, dp(16).toFloat()
         )
     }
 
@@ -772,30 +813,23 @@ class MainActivity : AppCompatActivity() {
             "Сядьте, положите руку на стол, приложите палец без нажима и не двигайтесь"
     }
 
+    /** Окно результата, затем (если сохранить) выбор метки. */
     private fun askTagAndSave(bpm: Int) {
-        val tags = DiaryStore.TAGS.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("Пульс $bpm уд/мин. Добавить метку:")
-            .setItems(tags) { _, which ->
-                DiaryStore.add(this, Measurement(System.currentTimeMillis(), bpm, tags[which]))
-                statusText.text = "Сохранено в дневник: $bpm уд/мин, «${tags[which]}»"
+        ResultDialogs.showResult(this, bpm,
+            onSave = {
+                ResultDialogs.chooseTag(this, bpm) { tag ->
+                    DiaryStore.add(this, Measurement(System.currentTimeMillis(), bpm, tag))
+                    statusText.text = "Сохранено в дневник: $bpm уд/мин, «$tag»"
+                }
+            },
+            onDiscard = {
+                statusText.text = "Результат не сохранён"
             }
-            .setNegativeButton("Не сохранять", null)
-            .show()
+        )
     }
 
     private fun showBreathResult(before: Int, after: Int) {
-        val diff = after - before
-        val comment = when {
-            diff < 0 -> "Пульс снизился на ${-diff}. Дыхание помогло расслабиться 👍"
-            diff == 0 -> "Пульс не изменился."
-            else -> "Пульс вырос на $diff. Попробуйте дышать медленнее и спокойнее."
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Результат упражнения")
-            .setMessage("До: $before уд/мин\nПосле: $after уд/мин\n\n$comment")
-            .setPositiveButton("Отлично", null)
-            .show()
+        ResultDialogs.showBreathResult(this, before, after)
     }
 
     // ---------- Жизненный цикл ----------

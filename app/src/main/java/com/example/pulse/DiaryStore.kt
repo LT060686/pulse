@@ -16,7 +16,7 @@ object DiaryStore {
     const val TAG_AFTER = "После дыхания"
 
     val TAGS = listOf(
-        "Утро", "В покое", "После тренировки", "После кофе", "Стресс", "Перед сном", NO_TAG
+        "Утро", "День", "Вечер", "Перед сном", "В покое", "После тренировки", "После кофе", "Стресс", NO_TAG
     )
 
     val ALL_TAGS = TAGS + listOf(TAG_BEFORE, TAG_AFTER)
