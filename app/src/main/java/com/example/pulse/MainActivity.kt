@@ -34,17 +34,22 @@ import java.util.concurrent.Executors
 class MainActivity : AppCompatActivity() {
 
     private enum class Mode { IDLE, MEASURE, BEFORE, BREATHING, AFTER }
+    private enum class Phase { PLACING, MEASURING }
 
     companion object {
         private const val MEASURE_MS = 20_000L
         private const val REQ_CAMERA = 1
         private const val BREATH_CYCLES = 6 // 6 циклов по 10 с = 1 минута
+        private const val PLACE_MS = 2000L         // столько палец должен лежать ровно перед замером
+        private const val DROPOUT_LIMIT_MS = 4000L // дольше без пальца — замер заново
+        private const val JUMP_LIMIT = 8.0         // скачок яркости между кадрами = рывок пальцем
     }
 
     private lateinit var monitor: MonitorView
     private lateinit var heart: AnatomicalHeartView
     private lateinit var previewView: PreviewView
     private lateinit var cameraLabel: TextView
+    private lateinit var fingerOverlay: FingerOverlayView
     private lateinit var breathingView: BreathingView
     private lateinit var statusText: TextView
     private lateinit var measureButton: TextView
@@ -58,9 +63,16 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile private var mode = Mode.IDLE
     @Volatile private var cameraActive = false
-    @Volatile private var startTime = 0L
+    // Состояние замера (меняется в потоке анализа кадров)
+    @Volatile private var phase = Phase.PLACING
+    private var okSince = 0L
+    private var measuredMs = 0L
+    private var lastFrameTime = 0L
+    private var dropoutStart = 0L
+    private var settleUntil = 0L
+    private var artifactUntil = 0L
+    private var lastY = -1.0
     private var lastUiUpdate = 0L
-    private var fingerWasOn = true
     private var beforeBpm = 0
     private var pendingAction: (() -> Unit)? = null
 
@@ -173,6 +185,10 @@ class MainActivity : AppCompatActivity() {
         camCard.addView(cameraLabel, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
+        fingerOverlay = FingerOverlayView(this)
+        camCard.addView(fingerOverlay, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
         camCard.addView(TextView(this).apply {
             text = "ДАТЧИК"
             textSize = 10f
@@ -182,7 +198,7 @@ class MainActivity : AppCompatActivity() {
         }, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START
         ))
-        row.addView(camCard, LinearLayout.LayoutParams(dp(130), LinearLayout.LayoutParams.MATCH_PARENT))
+        row.addView(camCard, LinearLayout.LayoutParams(dp(140), LinearLayout.LayoutParams.MATCH_PARENT))
 
         heart = AnatomicalHeartView(this)
         row.addView(heart, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
@@ -377,17 +393,32 @@ class MainActivity : AppCompatActivity() {
                 return@addListener
             }
 
-            detector.reset()
-            traceInit = false
-            fingerWasOn = true
-            startTime = SystemClock.elapsedRealtime()
+            resetMeasurementState()
             cameraActive = true
             cameraLabel.visibility = View.GONE
+            fingerOverlay.update(FingerState.NONE, 0f, 0f)
             monitor.setBpm(0)
+            monitor.setSignalLevel(0)
             monitor.clearTrace()
-            monitor.setStatus(stepLabel())
+            monitor.setStatus("ПОМЕСТИТЕ ПАЛЕЦ", MonitorView.ALARM_YELLOW, blink = true)
             monitor.timerText = ""
+            statusText.text = placingHint(FingerState.NONE)
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    /** Всё, что считает анализатор кадров, обнуляется перед новым замером. */
+    private fun resetMeasurementState() {
+        detector.reset()
+        phase = Phase.PLACING
+        okSince = 0L
+        measuredMs = 0L
+        lastFrameTime = 0L
+        dropoutStart = 0L
+        settleUntil = 0L
+        artifactUntil = 0L
+        lastY = -1.0
+        traceInit = false
+        lastUiUpdate = 0L
     }
 
     private fun stopCamera() {
@@ -399,6 +430,8 @@ class MainActivity : AppCompatActivity() {
         cameraProvider?.unbindAll()
         camera = null
         cameraLabel.visibility = View.VISIBLE
+        fingerOverlay.update(FingerState.OFF, 0f, 0f)
+        monitor.setSignalLevel(0)
     }
 
     private fun cancelAll() {
@@ -416,73 +449,193 @@ class MainActivity : AppCompatActivity() {
         return "%d:%02d".format(s / 60, s % 60)
     }
 
+    private fun placingHint(state: FingerState): String = when (state) {
+        FingerState.NONE, FingerState.OFF ->
+            "${stepHint()}\nПриложите подушечку пальца к задней камере и вспышке"
+        FingerState.PARTIAL ->
+            "Палец закрывает камеру не полностью.\nСдвиньте его так, чтобы закрыть и камеру, и вспышку"
+        FingerState.DARK ->
+            "Слишком темно. Прижмите палец легче, без силы"
+        FingerState.SETTLING ->
+            "Хорошо! Держите палец неподвижно…"
+        FingerState.OK ->
+            "Палец лежит правильно"
+    }
+
+    /** Класс кадра по яркости и красноте. */
+    private fun classify(stats: FrameStats): FingerState = when {
+        stats.coverage < 0.35f -> FingerState.NONE
+        stats.coverage < 0.85f -> FingerState.PARTIAL
+        stats.centerY < 22.0 -> FingerState.DARK
+        else -> FingerState.OK
+    }
+
+    private fun signalLevel(): Int {
+        val a = detector.amplitude()
+        return when {
+            a < 0.05 -> 1
+            a < 0.15 -> 2
+            a < 0.35 -> 3
+            a < 0.8 -> 4
+            else -> 5
+        }
+    }
+
     private fun analyze(image: ImageProxy) {
         try {
             if (!cameraActive) return
             val now = SystemClock.elapsedRealtime()
-            val means = frameMeans(image)
-            val brightness = means[0]
-            val redness = means[1]
-            // Палец под вспышкой даёт красную картинку
-            val fingerOn = redness > 138 && brightness > 30
+            val stats = frameStats(image)
+            val y = stats.centerY
+            val fingerOk = classify(stats) == FingerState.OK
+            val jump = fingerOk && lastY >= 0 && kotlin.math.abs(y - lastY) > JUMP_LIMIT
+            lastY = if (fingerOk) y else -1.0
+            val dt = if (lastFrameTime == 0L) 0L else minOf(now - lastFrameTime, 100L)
+            lastFrameTime = now
 
-            if (!fingerOn) {
-                detector.reset()
-                traceInit = false
-                startTime = now
-                if (fingerWasOn || now - lastUiUpdate > 500) {
-                    fingerWasOn = false
-                    lastUiUpdate = now
-                    runOnUiThread {
-                        if (!cameraActive) return@runOnUiThread
-                        monitor.setStatus("ПАЛЕЦ НЕ ОБНАРУЖЕН", MonitorView.ALARM_YELLOW, blink = true)
-                        monitor.setBpm(0)
-                        monitor.clearTrace()
-                        monitor.timerText = ""
-                        statusText.text = "${stepHint()}\nЗакройте пальцем камеру и вспышку"
+            var overlayState = classify(stats)
+            var progress = 0f
+            var beat = false
+            var restarted = false
+            var finished = false
+
+            when (phase) {
+                Phase.PLACING -> {
+                    if (fingerOk && !jump) {
+                        if (okSince == 0L) okSince = now
+                        progress = (now - okSince).toFloat() / PLACE_MS
+                        overlayState = FingerState.SETTLING
+                        if (now - okSince >= PLACE_MS) {
+                            // Палец лёг правильно и не двигается: начинаем замер
+                            phase = Phase.MEASURING
+                            detector.reset()
+                            measuredMs = 0L
+                            settleUntil = now + 300
+                            overlayState = FingerState.OK
+                        }
+                    } else {
+                        okSince = 0L
                     }
                 }
+                Phase.MEASURING -> {
+                    if (!fingerOk) {
+                        // Сигнал пропал: таймер на паузе, запись рвётся
+                        if (dropoutStart == 0L) {
+                            dropoutStart = now
+                            detector.markGap()
+                        }
+                        if (now - dropoutStart > DROPOUT_LIMIT_MS) {
+                            // Слишком долго без пальца: начинаем заново
+                            phase = Phase.PLACING
+                            okSince = 0L
+                            measuredMs = 0L
+                            dropoutStart = 0L
+                            detector.reset()
+                            restarted = true
+                        }
+                    } else {
+                        overlayState = FingerState.OK
+                        if (dropoutStart != 0L) {
+                            dropoutStart = 0L
+                            settleUntil = now + 700 // даём сигналу успокоиться
+                        }
+                        if (jump) {
+                            // Рывок пальцем: разрыв записи, короткая пауза
+                            detector.markGap()
+                            settleUntil = now + 600
+                            artifactUntil = now + 1200
+                        }
+                        if (now >= settleUntil) {
+                            detector.add(now, -y)
+                            measuredMs += dt
+                            beat = detector.pollBeat()
+                        }
+                        if (measuredMs >= MEASURE_MS) {
+                            cameraActive = false
+                            finished = true
+                        }
+                    }
+                }
+            }
+
+            if (finished) {
+                val result = detector.result()
+                runOnUiThread { onMeasurementDone(result) }
                 return
             }
 
-            // Кровь затемняет палец, поэтому переворачиваем знак: удар = пик
-            val v = -brightness
-            detector.add(now, v)
-
-            // Волна для экрана: убираем медленный дрейф и сглаживаем
-            if (!traceInit) {
-                trend = v
-                smoothHp = 0.0
-                traceInit = true
-            }
-            trend += 0.04 * (v - trend)
-            smoothHp += 0.5 * ((v - trend) - smoothHp)
-            val sample = smoothHp.toFloat()
-            val beat = detector.pollBeat()
-            val justFound = !fingerWasOn
-            fingerWasOn = true
-
-            val elapsed = now - startTime
-            if (elapsed >= MEASURE_MS) {
-                cameraActive = false
-                val bpm = detector.bpm()
-                runOnUiThread { onMeasurementDone(bpm) }
-                return
+            // Волна на экране: убираем медленный дрейф и сглаживаем
+            var sample = Float.NaN
+            if (fingerOk && !jump) {
+                val v = -y
+                if (!traceInit) {
+                    trend = v
+                    smoothHp = 0.0
+                    traceInit = true
+                }
+                trend += 0.04 * (v - trend)
+                smoothHp += 0.5 * ((v - trend) - smoothHp)
+                sample = smoothHp.toFloat()
+            } else if (!fingerOk) {
+                traceInit = false
             }
 
-            val updateNumbers = now - lastUiUpdate > 250 || justFound
-            if (updateNumbers) lastUiUpdate = now
-            val bpm = if (updateNumbers) detector.bpm() else -1
+            val slowUpdate = now - lastUiUpdate > 200 || restarted
+            if (slowUpdate) lastUiUpdate = now
+            val bpm = if (slowUpdate && phase == Phase.MEASURING) detector.bpm() else -1
+            val level = if (slowUpdate) (if (fingerOk) signalLevel() else 0) else -1
+            val phaseNow = phase
+            val measured = measuredMs
+            val dropped = dropoutStart != 0L
+            val artifact = now < artifactUntil
+            val coverage = stats.coverage
+            val placingState = classify(stats)
 
             runOnUiThread {
                 if (!cameraActive) return@runOnUiThread
-                monitor.addSample(now, sample)
+                if (!sample.isNaN()) monitor.addSample(now, sample)
                 if (beat) onBeat()
-                if (updateNumbers) {
-                    if (justFound) monitor.setStatus(stepLabel())
-                    if (bpm > 0) monitor.setBpm(bpm)
-                    monitor.timerText = "${formatTime(elapsed)} / ${formatTime(MEASURE_MS)}"
-                    statusText.text = stepHint()
+                fingerOverlay.update(overlayState, progress, coverage)
+                if (!slowUpdate) return@runOnUiThread
+
+                if (level >= 0) monitor.setSignalLevel(level)
+                if (restarted) {
+                    monitor.setBpm(0)
+                    monitor.clearTrace()
+                }
+                when (phaseNow) {
+                    Phase.PLACING -> {
+                        monitor.timerText = ""
+                        when (placingState) {
+                            FingerState.OK -> monitor.setStatus("ПОДГОТОВКА")
+                            FingerState.PARTIAL -> monitor.setStatus("ЗАКРОЙТЕ КАМЕРУ", MonitorView.ALARM_YELLOW, blink = true)
+                            FingerState.DARK -> monitor.setStatus("СЛАБАЯ ПОДСВЕТКА", MonitorView.ALARM_YELLOW, blink = true)
+                            else -> monitor.setStatus("ПОМЕСТИТЕ ПАЛЕЦ", MonitorView.ALARM_YELLOW, blink = true)
+                        }
+                        statusText.text = if (restarted) {
+                            "Палец убран слишком надолго — замер начнётся заново.\nПриложите палец к камере"
+                        } else {
+                            placingHint(if (placingState == FingerState.OK) FingerState.SETTLING else placingState)
+                        }
+                    }
+                    Phase.MEASURING -> {
+                        if (bpm > 0) monitor.setBpm(bpm)
+                        monitor.timerText = "${formatTime(measured)} / ${formatTime(MEASURE_MS)}"
+                        when {
+                            dropped -> {
+                                monitor.setStatus("СИГНАЛ ПОТЕРЯН", MonitorView.ALARM_YELLOW, blink = true)
+                                statusText.text = "Сигнал пропал, замер на паузе.\nВерните палец на камеру"
+                            }
+                            artifact -> {
+                                monitor.setStatus("ПОМЕХИ", MonitorView.ALARM_YELLOW)
+                                statusText.text = "Палец сдвинулся. Держите его неподвижно"
+                            }
+                            else -> {
+                                monitor.setStatus(stepLabel())
+                                statusText.text = stepHint()
+                            }
+                        }
+                    }
                 }
             }
         } finally {
@@ -490,8 +643,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Средняя яркость (Y) и краснота (V) в центре кадра. */
-    private fun frameMeans(image: ImageProxy): DoubleArray {
+    private class FrameStats(val coverage: Float, val centerY: Double)
+
+    /**
+     * Делит кадр на 6x6 участков и считает, какая доля из них «красная и светлая»
+     * (палец под вспышкой), а также среднюю яркость центра кадра — по ней считается пульс.
+     */
+    private fun frameStats(image: ImageProxy): FrameStats {
         val w = image.width
         val h = image.height
         val yPlane = image.planes[0]
@@ -499,47 +657,54 @@ class MainActivity : AppCompatActivity() {
         val yBuf = yPlane.buffer
         val vBuf = vPlane.buffer
 
-        val x0 = w / 4
-        val x1 = w * 3 / 4
-        val y0 = h / 4
-        val y1 = h * 3 / 4
+        val cells = 6
+        var covered = 0
+        var centerSum = 0L
+        var centerCount = 0
+        for (cy in 0 until cells) {
+            for (cx in 0 until cells) {
+                val x0 = w * (cx * 2 + 1) / (cells * 2)   // центр участка
+                val y0 = h * (cy * 2 + 1) / (cells * 2)
+                var ySum = 0
+                var vSum = 0
+                var n = 0
+                for (dy in -2..2) {
+                    for (dx in -2..2) {
+                        val px = (x0 + dx * 3).coerceIn(0, w - 2)
+                        val py = (y0 + dy * 3).coerceIn(0, h - 2)
+                        ySum += yBuf.get(py * yPlane.rowStride + px * yPlane.pixelStride).toInt() and 0xFF
+                        vSum += vBuf.get((py / 2) * vPlane.rowStride + (px / 2) * vPlane.pixelStride).toInt() and 0xFF
+                        n++
+                    }
+                }
+                val yMean = ySum / n
+                val vMean = vSum / n
+                if (vMean > 135 && yMean > 18) covered++
+            }
+        }
 
-        var ySum = 0L
-        var yCount = 0
-        var row = y0
-        while (row < y1) {
-            var col = x0
-            while (col < x1) {
-                ySum += yBuf.get(row * yPlane.rowStride + col * yPlane.pixelStride).toInt() and 0xFF
-                yCount++
+        // Центр кадра: плотная выборка для сигнала пульса
+        var row = h / 4
+        while (row < h * 3 / 4) {
+            var col = w / 4
+            while (col < w * 3 / 4) {
+                centerSum += yBuf.get(row * yPlane.rowStride + col * yPlane.pixelStride).toInt() and 0xFF
+                centerCount++
                 col += 4
             }
             row += 4
         }
-
-        var vSum = 0L
-        var vCount = 0
-        row = y0 / 2
-        while (row < y1 / 2) {
-            var col = x0 / 2
-            while (col < x1 / 2) {
-                vSum += vBuf.get(row * vPlane.rowStride + col * vPlane.pixelStride).toInt() and 0xFF
-                vCount++
-                col += 2
-            }
-            row += 2
-        }
-
-        return doubleArrayOf(
-            ySum.toDouble() / maxOf(1, yCount),
-            vSum.toDouble() / maxOf(1, vCount)
+        return FrameStats(
+            covered.toFloat() / (cells * cells),
+            centerSum.toDouble() / maxOf(1, centerCount)
         )
     }
 
     // ---------- Результаты ----------
 
-    private fun onMeasurementDone(bpm: Int) {
+    private fun onMeasurementDone(result: PulseResult) {
         val finished = mode
+        val bpm = if (result.reliable) result.bpm else 0
         stopCamera()
         monitor.timerText = ""
 
@@ -602,8 +767,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun showFail() {
         monitor.setBpm(0)
-        monitor.setStatus("НЕ УДАЛОСЬ ИЗМЕРИТЬ", MonitorView.ALARM_RED)
-        statusText.text = "Не получилось. Держите палец неподвижно, без нажима, и попробуйте ещё раз"
+        monitor.setStatus("СИГНАЛ НЕСТАБИЛЕН", MonitorView.ALARM_RED)
+        statusText.text = "Не удалось надёжно измерить: сигнал был неровным.\n" +
+            "Сядьте, положите руку на стол, приложите палец без нажима и не двигайтесь"
     }
 
     private fun askTagAndSave(bpm: Int) {

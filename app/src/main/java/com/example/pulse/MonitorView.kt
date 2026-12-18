@@ -67,6 +67,18 @@ class MonitorView(context: Context) : View(context) {
 
     // ---------- Управление ----------
 
+    private var signalLevel = 0
+    private val barPaint = Paint()
+
+    /** Сила сигнала от 0 до 5. */
+    fun setSignalLevel(level: Int) {
+        val l = level.coerceIn(0, 5)
+        if (l != signalLevel) {
+            signalLevel = l
+            invalidate()
+        }
+    }
+
     fun setBpm(value: Int) {
         bpm = value
         invalidate()
@@ -183,6 +195,18 @@ class MonitorView(context: Context) : View(context) {
         labelPaint.textSize = 13 * d
         labelPaint.textAlign = Paint.Align.LEFT
         canvas.drawText("PLETH", pad, traceTop + 14 * d, labelPaint)
+
+        // Сила сигнала: 5 полосок, как на пульсоксиметре
+        val barW = 5 * d
+        val barGap = 3 * d
+        val barsRight = w - pad
+        val barsBottom = traceTop + 16 * d
+        for (i in 0 until 5) {
+            val bh = (4 + i * 3) * d
+            val bx = barsRight - (5 - i) * (barW + barGap) + barGap
+            barPaint.color = if (i < signalLevel) PLETH_CYAN else Color.argb(45, 64, 224, 255)
+            canvas.drawRect(bx, barsBottom - bh, bx + barW, barsBottom, barPaint)
+        }
 
         tracePaint.strokeWidth = 2.6f * d
         val midY = (traceTop + traceBottom) / 2 + 6 * d
