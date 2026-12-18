@@ -1,11 +1,8 @@
 package com.example.pulse
 
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
-
-enum class SignalQuality { WAITING, GOOD, MOVING, PRESSING }
 
 /**
  * Находит пульс по изменению яркости пальца на камере.
@@ -17,22 +14,16 @@ class PulseDetector {
     private val windowMs = 10_000L
     private val minGapMs = 333L // не чаще 180 ударов в минуту
     private var lastBeat = 0L
-    private var movingUntil = 0L
 
     @Synchronized
     fun reset() {
         times.clear()
         values.clear()
         lastBeat = 0L
-        movingUntil = 0L
     }
 
     @Synchronized
     fun add(timeMs: Long, value: Double) {
-        // Резкий скачок яркости между кадрами означает, что палец сдвинулся
-        if (values.isNotEmpty() && abs(value - values.last()) > 6.0) {
-            movingUntil = timeMs + 1500
-        }
         times.add(timeMs)
         values.add(value)
         while (times.isNotEmpty() && timeMs - times[0] > windowMs) {
@@ -44,29 +35,6 @@ class PulseDetector {
     /** Очищенный сигнал для графика. */
     @Synchronized
     fun signal(): DoubleArray = filtered()
-
-    /** Оценка качества сигнала за последние 3 секунды. */
-    @Synchronized
-    fun quality(): SignalQuality {
-        val n = values.size
-        if (n == 0) return SignalQuality.WAITING
-        if (times[n - 1] < movingUntil) return SignalQuality.MOVING
-        if (n < 20 || times[n - 1] - times[0] < 2500) return SignalQuality.WAITING
-        val sig = filtered()
-        var sq = 0.0
-        var count = 0
-        for (i in n - 1 downTo 0) {
-            if (times[n - 1] - times[i] > 3000) break
-            sq += sig[i] * sig[i]
-            count++
-        }
-        val std = sqrt(sq / max(1, count))
-        return when {
-            std > 5.0 -> SignalQuality.MOVING
-            std < 0.12 -> SignalQuality.PRESSING
-            else -> SignalQuality.GOOD
-        }
-    }
 
     /** true один раз на каждый новый найденный удар. */
     @Synchronized

@@ -18,6 +18,16 @@ object Palette {
 
 fun Context.dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
+/** Обрезать содержимое вида по скруглённым углам. */
+fun android.view.View.roundClip(radiusPx: Float) {
+    outlineProvider = object : android.view.ViewOutlineProvider() {
+        override fun getOutline(view: android.view.View, outline: android.graphics.Outline) {
+            outline.setRoundRect(0, 0, view.width, view.height, radiusPx)
+        }
+    }
+    clipToOutline = true
+}
+
 fun roundedBg(color: Int, radiusPx: Float): GradientDrawable =
     GradientDrawable().apply {
         setColor(color)

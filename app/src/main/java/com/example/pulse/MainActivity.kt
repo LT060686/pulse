@@ -4,9 +4,9 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.graphics.Typeface
 import android.media.AudioManager
-import android.media.ToneGenerator
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Size
@@ -23,7 +23,9 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import java.util.concurrent.ExecutorService
@@ -39,10 +41,11 @@ class MainActivity : AppCompatActivity() {
         private const val BREATH_CYCLES = 6 // 6 циклов по 10 с = 1 минута
     }
 
-    private lateinit var heartView: HeartView
+    private lateinit var monitor: MonitorView
+    private lateinit var heart: AnatomicalHeartView
+    private lateinit var previewView: PreviewView
+    private lateinit var cameraLabel: TextView
     private lateinit var breathingView: BreathingView
-    private lateinit var qualityText: TextView
-    private lateinit var graph: PulseGraphView
     private lateinit var statusText: TextView
     private lateinit var measureButton: TextView
     private lateinit var breathButton: TextView
@@ -57,23 +60,27 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var cameraActive = false
     @Volatile private var startTime = 0L
     private var lastUiUpdate = 0L
+    private var fingerWasOn = true
     private var beforeBpm = 0
     private var pendingAction: (() -> Unit)? = null
 
-    private var toneGenerator: ToneGenerator? = null
+    // Фильтр для волны на экране
+    private var traceInit = false
+    private var trend = 0.0
+    private var smoothHp = 0.0
+
+    private var beeper: BeepPlayer? = null
     private var soundOn = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        volumeControlStream = AudioManager.STREAM_MUSIC
         soundOn = getSharedPreferences("settings", Context.MODE_PRIVATE).getBoolean("sound", true)
-        toneGenerator = try {
-            ToneGenerator(AudioManager.STREAM_MUSIC, 70)
-        } catch (_: Exception) {
-            null
-        }
+        beeper = BeepPlayer()
         buildUi()
         updateButtons()
+        monitor.setStatus("ГОТОВ К ИЗМЕРЕНИЮ")
     }
 
     // ---------- Интерфейс ----------
@@ -85,27 +92,27 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Palette.TEXT)
             gravity = Gravity.CENTER
-            background = roundedBg(color, dp(16).toFloat())
+            background = roundedBg(color, dp(14).toFloat())
             setOnClickListener { onClick() }
         }
 
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(20), dp(24), dp(20), dp(20))
+            setPadding(dp(16), dp(20), dp(16), dp(16))
         }
 
-        // Верхняя строка: название, звук, дневник
+        // Верхняя строка
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         top.addView(TextView(this).apply {
-            text = "Пульсометр"
-            textSize = 24f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Palette.TEXT)
+            text = "ПУЛЬСОМЕТР"
+            textSize = 20f
+            letterSpacing = 0.12f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(MonitorView.HR_GREEN)
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
         soundButton = TextView(this).apply {
@@ -115,7 +122,6 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { toggleSound() }
         }
         top.addView(soundButton, LinearLayout.LayoutParams(dp(48), dp(44)).apply { rightMargin = dp(8) })
-
         top.addView(TextView(this).apply {
             text = "Дневник"
             textSize = 15f
@@ -127,39 +133,75 @@ class MainActivity : AppCompatActivity() {
                 if (mode == Mode.IDLE) startActivity(Intent(this@MainActivity, DiaryActivity::class.java))
             }
         }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)))
-        root.addView(top, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
+        root.addView(top)
 
-        // Сердце и круг дыхания на одном месте
+        // Корпус прибора с экраном монитора
+        val bezel = FrameLayout(this).apply {
+            background = roundedBg(Color.rgb(44, 46, 54), dp(20).toFloat())
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        monitor = MonitorView(this).apply { roundClip(dp(12).toFloat()) }
+        bezel.addView(monitor, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, dp(250)
+        ))
+        root.addView(bezel, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(14) })
+
+        // Камера и сердце; во время упражнения поверх них круг дыхания
         val stage = FrameLayout(this)
-        heartView = HeartView(this)
-        breathingView = BreathingView(this).apply { visibility = View.GONE }
-        stage.addView(heartView, FrameLayout.LayoutParams(
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+        val camCard = FrameLayout(this).apply {
+            background = roundedBg(Color.BLACK, dp(16).toFloat())
+            roundClip(dp(16).toFloat())
+        }
+        previewView = PreviewView(this).apply {
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+        camCard.addView(previewView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
+        cameraLabel = TextView(this).apply {
+            text = "КАМЕРА\nвыключена"
+            textSize = 12f
+            gravity = Gravity.CENTER
+            typeface = Typeface.MONOSPACE
+            setTextColor(Palette.GRAY)
+        }
+        camCard.addView(cameraLabel, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        camCard.addView(TextView(this).apply {
+            text = "ДАТЧИК"
+            textSize = 10f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(MonitorView.HR_GREEN)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START
+        ))
+        row.addView(camCard, LinearLayout.LayoutParams(dp(130), LinearLayout.LayoutParams.MATCH_PARENT))
+
+        heart = AnatomicalHeartView(this)
+        row.addView(heart, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+            leftMargin = dp(12)
+        })
+
+        stage.addView(row, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        breathingView = BreathingView(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Palette.BG)
+        }
         stage.addView(breathingView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
         root.addView(stage, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(260)
-        ).apply { topMargin = dp(12) })
-
-        qualityText = TextView(this).apply {
-            textSize = 15f
-            gravity = Gravity.CENTER
-            setTextColor(Palette.GRAY)
-        }
-        root.addView(qualityText, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(4) })
-
-        graph = PulseGraphView(this).apply {
-            background = roundedBg(Palette.CARD, dp(14).toFloat())
-        }
-        root.addView(graph, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(110)
-        ).apply { topMargin = dp(12) })
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(200)
+        ).apply { topMargin = dp(14) })
 
         statusText = TextView(this).apply {
             text = "«Измерить» — обычный замер.\n«Дыхание» — упражнение с замером до и после."
@@ -178,7 +220,7 @@ class MainActivity : AppCompatActivity() {
         buttons.addView(breathButton, LinearLayout.LayoutParams(0, dp(56), 1f).apply { leftMargin = dp(6) })
         root.addView(buttons, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(18) })
+        ).apply { topMargin = dp(16) })
 
         root.addView(TextView(this).apply {
             text = "Не медицинский прибор. Результат примерный."
@@ -187,7 +229,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
         }, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(12) })
+        ).apply { topMargin = dp(10) })
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Palette.BG)
@@ -205,13 +247,12 @@ class MainActivity : AppCompatActivity() {
         measureButton.alpha = if (breathingFlow) 0.4f else 1f
         breathButton.alpha = if (mode == Mode.MEASURE) 0.4f else 1f
         breathButton.background = roundedBg(
-            if (breathingFlow) Palette.RED else Palette.CARD, dp(16).toFloat()
+            if (breathingFlow) Palette.RED else Palette.CARD, dp(14).toFloat()
         )
     }
 
     private fun showBreathing(show: Boolean) {
         breathingView.visibility = if (show) View.VISIBLE else View.GONE
-        heartView.visibility = if (show) View.INVISIBLE else View.VISIBLE
     }
 
     private fun toggleSound() {
@@ -224,37 +265,22 @@ class MainActivity : AppCompatActivity() {
         soundButton.text = if (soundOn) "🔊" else "🔇"
     }
 
-    private fun beep() {
-        if (!soundOn) return
-        try {
-            toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 70)
-        } catch (_: Exception) {
-        }
+    private fun onBeat() {
+        monitor.beat()
+        heart.beat()
+        if (soundOn) beeper?.play()
     }
 
-    private fun showQuality(q: SignalQuality?) {
-        when (q) {
-            null -> {
-                qualityText.text = "● Палец не обнаружен"
-                qualityText.setTextColor(Palette.RED)
-            }
-            SignalQuality.WAITING -> {
-                qualityText.text = "● Настраиваюсь на сигнал…"
-                qualityText.setTextColor(Palette.GRAY)
-            }
-            SignalQuality.GOOD -> {
-                qualityText.text = "● Сигнал: хорошо"
-                qualityText.setTextColor(Palette.GREEN)
-            }
-            SignalQuality.MOVING -> {
-                qualityText.text = "● Двигаете пальцем"
-                qualityText.setTextColor(Palette.ORANGE)
-            }
-            SignalQuality.PRESSING -> {
-                qualityText.text = "● Слишком сильно давите"
-                qualityText.setTextColor(Palette.ORANGE)
-            }
-        }
+    private fun stepLabel(): String = when (mode) {
+        Mode.BEFORE -> "ЗАМЕР ДО"
+        Mode.AFTER -> "ЗАМЕР ПОСЛЕ"
+        else -> "ИЗМЕРЕНИЕ"
+    }
+
+    private fun stepHint(): String = when (mode) {
+        Mode.BEFORE -> "Шаг 1 из 3: замер до упражнения."
+        Mode.AFTER -> "Шаг 3 из 3: замер после упражнения."
+        else -> "Не двигайтесь, дышите спокойно."
     }
 
     // ---------- Кнопки ----------
@@ -268,7 +294,7 @@ class MainActivity : AppCompatActivity() {
             Mode.IDLE -> withCameraPermission {
                 mode = Mode.MEASURE
                 updateButtons()
-                statusText.text = "Закройте пальцем заднюю камеру и вспышку"
+                statusText.text = "Закройте пальцем заднюю камеру и вспышку, без нажима"
                 startCamera()
             }
             else -> {}
@@ -330,6 +356,9 @@ class MainActivity : AppCompatActivity() {
             val provider = future.get()
             cameraProvider = provider
 
+            val preview = Preview.Builder().build().also {
+                it.setSurfaceProvider(previewView.surfaceProvider)
+            }
             val analysis = ImageAnalysis.Builder()
                 .setTargetResolution(Size(320, 240))
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -338,7 +367,9 @@ class MainActivity : AppCompatActivity() {
 
             try {
                 provider.unbindAll()
-                camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+                camera = provider.bindToLifecycle(
+                    this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis
+                )
                 camera?.cameraControl?.enableTorch(true)
             } catch (e: Exception) {
                 cancelAll()
@@ -347,11 +378,15 @@ class MainActivity : AppCompatActivity() {
             }
 
             detector.reset()
+            traceInit = false
+            fingerWasOn = true
             startTime = SystemClock.elapsedRealtime()
             cameraActive = true
-            heartView.bpmText = "--"
-            graph.setData(DoubleArray(0))
-            showQuality(SignalQuality.WAITING)
+            cameraLabel.visibility = View.GONE
+            monitor.setBpm(0)
+            monitor.clearTrace()
+            monitor.setStatus(stepLabel())
+            monitor.timerText = ""
         }, ContextCompat.getMainExecutor(this))
     }
 
@@ -363,6 +398,7 @@ class MainActivity : AppCompatActivity() {
         }
         cameraProvider?.unbindAll()
         camera = null
+        cameraLabel.visibility = View.VISIBLE
     }
 
     private fun cancelAll() {
@@ -370,14 +406,14 @@ class MainActivity : AppCompatActivity() {
         breathingView.stop()
         showBreathing(false)
         mode = Mode.IDLE
-        qualityText.text = ""
         updateButtons()
+        monitor.setStatus("ГОТОВ К ИЗМЕРЕНИЮ")
+        monitor.timerText = ""
     }
 
-    private fun stepPrefix(): String = when (mode) {
-        Mode.BEFORE -> "Шаг 1 из 3: замер до."
-        Mode.AFTER -> "Шаг 3 из 3: замер после."
-        else -> "Измеряю, не двигайтесь."
+    private fun formatTime(ms: Long): String {
+        val s = (ms / 1000).toInt()
+        return "%d:%02d".format(s / 60, s % 60)
     }
 
     private fun analyze(image: ImageProxy) {
@@ -392,52 +428,61 @@ class MainActivity : AppCompatActivity() {
 
             if (!fingerOn) {
                 detector.reset()
+                traceInit = false
                 startTime = now
-                if (now - lastUiUpdate > 300) {
+                if (fingerWasOn || now - lastUiUpdate > 500) {
+                    fingerWasOn = false
                     lastUiUpdate = now
                     runOnUiThread {
                         if (!cameraActive) return@runOnUiThread
-                        showQuality(null)
-                        statusText.text = "${stepPrefix()}\nЗакройте пальцем камеру и вспышку"
-                        heartView.bpmText = "--"
-                        graph.setData(DoubleArray(0))
+                        monitor.setStatus("ПАЛЕЦ НЕ ОБНАРУЖЕН", MonitorView.ALARM_YELLOW, blink = true)
+                        monitor.setBpm(0)
+                        monitor.clearTrace()
+                        monitor.timerText = ""
+                        statusText.text = "${stepHint()}\nЗакройте пальцем камеру и вспышку"
                     }
                 }
                 return
             }
 
             // Кровь затемняет палец, поэтому переворачиваем знак: удар = пик
-            detector.add(now, -brightness)
+            val v = -brightness
+            detector.add(now, v)
 
-            if (detector.pollBeat()) {
-                runOnUiThread {
-                    if (!cameraActive) return@runOnUiThread
-                    heartView.beat()
-                    beep()
-                }
+            // Волна для экрана: убираем медленный дрейф и сглаживаем
+            if (!traceInit) {
+                trend = v
+                smoothHp = 0.0
+                traceInit = true
             }
+            trend += 0.04 * (v - trend)
+            smoothHp += 0.5 * ((v - trend) - smoothHp)
+            val sample = smoothHp.toFloat()
+            val beat = detector.pollBeat()
+            val justFound = !fingerWasOn
+            fingerWasOn = true
 
             val elapsed = now - startTime
             if (elapsed >= MEASURE_MS) {
                 cameraActive = false
                 val bpm = detector.bpm()
-                val sig = detector.signal()
-                runOnUiThread { onMeasurementDone(bpm, sig) }
+                runOnUiThread { onMeasurementDone(bpm) }
                 return
             }
 
-            if (now - lastUiUpdate > 100) {
-                lastUiUpdate = now
-                val bpm = detector.bpm()
-                val sig = detector.signal()
-                val quality = detector.quality()
-                val left = ((MEASURE_MS - elapsed) / 1000).toInt() + 1
-                runOnUiThread {
-                    if (!cameraActive) return@runOnUiThread
-                    graph.setData(sig)
-                    showQuality(quality)
-                    if (bpm > 0) heartView.bpmText = bpm.toString()
-                    statusText.text = "${stepPrefix()}\nОсталось $left с"
+            val updateNumbers = now - lastUiUpdate > 250 || justFound
+            if (updateNumbers) lastUiUpdate = now
+            val bpm = if (updateNumbers) detector.bpm() else -1
+
+            runOnUiThread {
+                if (!cameraActive) return@runOnUiThread
+                monitor.addSample(now, sample)
+                if (beat) onBeat()
+                if (updateNumbers) {
+                    if (justFound) monitor.setStatus(stepLabel())
+                    if (bpm > 0) monitor.setBpm(bpm)
+                    monitor.timerText = "${formatTime(elapsed)} / ${formatTime(MEASURE_MS)}"
+                    statusText.text = stepHint()
                 }
             }
         } finally {
@@ -493,18 +538,18 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Результаты ----------
 
-    private fun onMeasurementDone(bpm: Int, sig: DoubleArray) {
+    private fun onMeasurementDone(bpm: Int) {
         val finished = mode
         stopCamera()
-        graph.setData(sig)
-        qualityText.text = ""
+        monitor.timerText = ""
 
         when (finished) {
             Mode.MEASURE -> {
                 mode = Mode.IDLE
                 updateButtons()
                 if (bpm > 0) {
-                    heartView.bpmText = bpm.toString()
+                    monitor.setBpm(bpm)
+                    monitor.setStatus("ГОТОВО")
                     statusText.text = "Готово! Пульс: $bpm уд/мин"
                     askTagAndSave(bpm)
                 } else {
@@ -519,7 +564,8 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 beforeBpm = bpm
-                heartView.bpmText = bpm.toString()
+                monitor.setBpm(bpm)
+                monitor.setStatus("ДЫХАТЕЛЬНОЕ УПРАЖНЕНИЕ", MonitorView.PLETH_CYAN)
                 mode = Mode.BREATHING
                 updateButtons()
                 statusText.text = "Шаг 2 из 3: пульс до — $bpm.\nУберите палец и дышите вместе с кругом"
@@ -533,7 +579,8 @@ class MainActivity : AppCompatActivity() {
                     showFail()
                     return
                 }
-                heartView.bpmText = bpm.toString()
+                monitor.setBpm(bpm)
+                monitor.setStatus("ГОТОВО")
                 val now = System.currentTimeMillis()
                 DiaryStore.add(this, Measurement(now - 1, beforeBpm, DiaryStore.TAG_BEFORE))
                 DiaryStore.add(this, Measurement(now, bpm, DiaryStore.TAG_AFTER))
@@ -554,7 +601,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showFail() {
-        heartView.bpmText = "--"
+        monitor.setBpm(0)
+        monitor.setStatus("НЕ УДАЛОСЬ ИЗМЕРИТЬ", MonitorView.ALARM_RED)
         statusText.text = "Не получилось. Держите палец неподвижно, без нажима, и попробуйте ещё раз"
     }
 
@@ -597,7 +645,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         analyzerExecutor.shutdown()
-        toneGenerator?.release()
-        toneGenerator = null
+        beeper?.release()
+        beeper = null
     }
 }
