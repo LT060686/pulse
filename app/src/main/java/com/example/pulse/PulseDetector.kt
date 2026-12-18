@@ -1,8 +1,11 @@
 package com.example.pulse
 
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+
+enum class SignalQuality { WAITING, GOOD, MOVING, PRESSING }
 
 /**
  * Находит пульс по изменению яркости пальца на камере.
@@ -12,15 +15,24 @@ class PulseDetector {
     private val times = ArrayList<Long>()
     private val values = ArrayList<Double>()
     private val windowMs = 10_000L
+    private val minGapMs = 333L // не чаще 180 ударов в минуту
+    private var lastBeat = 0L
+    private var movingUntil = 0L
 
     @Synchronized
     fun reset() {
         times.clear()
         values.clear()
+        lastBeat = 0L
+        movingUntil = 0L
     }
 
     @Synchronized
     fun add(timeMs: Long, value: Double) {
+        // Резкий скачок яркости между кадрами означает, что палец сдвинулся
+        if (values.isNotEmpty() && abs(value - values.last()) > 6.0) {
+            movingUntil = timeMs + 1500
+        }
         times.add(timeMs)
         values.add(value)
         while (times.isNotEmpty() && timeMs - times[0] > windowMs) {
@@ -33,20 +45,69 @@ class PulseDetector {
     @Synchronized
     fun signal(): DoubleArray = filtered()
 
+    /** Оценка качества сигнала за последние 3 секунды. */
+    @Synchronized
+    fun quality(): SignalQuality {
+        val n = values.size
+        if (n == 0) return SignalQuality.WAITING
+        if (times[n - 1] < movingUntil) return SignalQuality.MOVING
+        if (n < 20 || times[n - 1] - times[0] < 2500) return SignalQuality.WAITING
+        val sig = filtered()
+        var sq = 0.0
+        var count = 0
+        for (i in n - 1 downTo 0) {
+            if (times[n - 1] - times[i] > 3000) break
+            sq += sig[i] * sig[i]
+            count++
+        }
+        val std = sqrt(sq / max(1, count))
+        return when {
+            std > 5.0 -> SignalQuality.MOVING
+            std < 0.12 -> SignalQuality.PRESSING
+            else -> SignalQuality.GOOD
+        }
+    }
+
+    /** true один раз на каждый новый найденный удар. */
+    @Synchronized
+    fun pollBeat(): Boolean {
+        val n = values.size
+        if (n < 20 || times[n - 1] - times[0] < 2000) return false
+        val peaks = findPeaks(filtered())
+        if (peaks.isEmpty()) return false
+        val p = peaks.last()
+        if (p > lastBeat + minGapMs - 30 && times[n - 1] - p < 400) {
+            lastBeat = p
+            return true
+        }
+        return false
+    }
+
     /** Пульс в ударах в минуту, или 0, если данных пока мало. */
     @Synchronized
     fun bpm(): Int {
         val n = values.size
         if (n < 30 || times[n - 1] - times[0] < 5000) return 0
-        val sig = filtered()
-        if (sig.size != n) return 0
+        val peakTimes = findPeaks(filtered())
+        val intervals = ArrayList<Long>()
+        for (i in 1 until peakTimes.size) {
+            val d = peakTimes[i] - peakTimes[i - 1]
+            if (d in minGapMs..1500L) intervals.add(d)
+        }
+        if (intervals.size < 3) return 0
+        intervals.sort()
+        val median = intervals[intervals.size / 2]
+        return (60_000.0 / median).roundToInt()
+    }
 
+    private fun findPeaks(sig: DoubleArray): List<Long> {
+        val n = sig.size
+        if (n < 3 || n != times.size) return emptyList()
         var sq = 0.0
         for (v in sig) sq += v * v
         val std = sqrt(sq / n)
-        if (std <= 0.0) return 0
+        if (std <= 0.0) return emptyList()
 
-        val minGapMs = 333L // не чаще 180 ударов в минуту
         val peakTimes = ArrayList<Long>()
         val peakValues = ArrayList<Double>()
         for (i in 1 until n - 1) {
@@ -63,16 +124,7 @@ class PulseDetector {
                 peakValues.add(v)
             }
         }
-
-        val intervals = ArrayList<Long>()
-        for (i in 1 until peakTimes.size) {
-            val d = peakTimes[i] - peakTimes[i - 1]
-            if (d in 333L..1500L) intervals.add(d)
-        }
-        if (intervals.size < 3) return 0
-        intervals.sort()
-        val median = intervals[intervals.size / 2]
-        return (60_000.0 / median).roundToInt()
+        return peakTimes
     }
 
     private fun filtered(): DoubleArray {

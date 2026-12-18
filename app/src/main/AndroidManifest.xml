@@ -7,6 +7,8 @@
 
     <application
         android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="Пульсометр"
         android:theme="@style/Theme.AppCompat.NoActionBar">
 
@@ -19,5 +21,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".DiaryActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
     </application>
 </manifest>
